@@ -1,0 +1,19 @@
+feedback_text,date,source,customer_id,product_category
+The checkout page freezes whenever I apply a discount coupon code on Safari.,2026-12-15,support_ticket,demo_user_001,checkout
+Coupon field hangs for 10 seconds and then clears my cart on mobile checkout.,2026-12-14,app_review,demo_user_002,checkout
+Love the new instant invoice PDF export—saves our finance team hours every Friday.,2026-12-13,survey,demo_user_003,billing
+Please add SSO with Okta so our security team can onboard 40 more seats.,2026-12-12,support_ticket,demo_user_004,auth
+Discount code validation fails silently and still charges full price if you click Pay fast.,2026-12-11,support_ticket,demo_user_005,checkout
+Dashboard charts load much faster after this week's update.,2026-12-10,survey,demo_user_006,performance
+Mobile app crashes right after uploading a CSV larger than 2MB.,2026-12-09,app_review,demo_user_007,mobile
+Would love dark mode support in the reporting view.,2026-12-08,survey,demo_user_008,ui
+Billing page charged us twice when retrying a failed card payment.,2026-12-07,support_ticket,demo_user_009,billing
+Onboarding checklist was super clear and got us live in 15 minutes.,2026-12-06,survey,demo_user_010,onboarding
+Promo code box disappears when switching shipping address at checkout.,2026-12-04,support_ticket,demo_user_011,checkout
+Need bulk CSV export for audit logs with date range filters.,2026-12-03,support_ticket,demo_user_012,export
+Search results are slow when filtering by more than three tags.,2026-11-28,survey,demo_user_013,search
+Great customer support response time—resolved our webhook issue in 20 minutes.,2026-11-26,survey,demo_user_014,support
+Mobile login keeps logging me out every time I switch apps.,2026-11-24,app_review,demo_user_015,auth
+CSV import worked smoothly and caught two bad date rows automatically.,2026-11-22,survey,demo_user_016,onboarding
+Billing receipts do not show our VAT tax ID on the PDF.,2026-11-20,support_ticket,demo_user_017,billing
+Search bar works okay but could highlight matching keywords.,2026-11-19,survey,demo_user_018,search
