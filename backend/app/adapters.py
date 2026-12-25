@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import csv
+import datetime as dt
 import io
 from abc import ABC, abstractmethod
-from typing import BinaryIO, Iterator
+from typing import Any, BinaryIO, Iterator
 
 from pydantic import ValidationError
 
@@ -117,18 +118,122 @@ class AppReviewAdapter(FeedbackSourceAdapter):
 
 
 class SupportTicketAdapter(FeedbackSourceAdapter):
-    """Placeholder interface for future Zendesk / Intercom ticket ingestion."""
+    """Adapter for Zendesk support ticket webhook payloads."""
 
-    source_type = "support_ticket"
+    source_type = "zendesk"
+
+    @staticmethod
+    def normalize_zendesk_payload(payload: dict[str, Any]) -> FeedbackIn:
+        """Normalize nested or flat Zendesk webhook JSON into a validated FeedbackIn."""
+        if not isinstance(payload, dict):
+            raise AdapterValidationError("Zendesk webhook payload must be a JSON object.")
+
+        ticket = payload.get("ticket") if isinstance(payload.get("ticket"), dict) else payload
+        subject = str(ticket.get("subject") or "").strip()
+        description = str(ticket.get("description") or ticket.get("comment") or "").strip()
+
+        if subject and description and subject.lower() not in description.lower():
+            feedback_text = f"{subject}: {description}"
+        else:
+            feedback_text = description or subject
+
+        if not feedback_text:
+            raise AdapterValidationError("Zendesk payload must include ticket subject or description.")
+
+        requester = ticket.get("requester") if isinstance(ticket.get("requester"), dict) else {}
+        customer_id = str(
+            requester.get("email")
+            or requester.get("id")
+            or ticket.get("requester_email")
+            or ticket.get("requester_id")
+            or ticket.get("customer_id")
+            or ticket.get("id")
+            or "zendesk_anonymous"
+        ).strip()
+
+        raw_date = str(ticket.get("created_at") or ticket.get("updated_at") or "").strip()
+        date_str = raw_date[:10] if len(raw_date) >= 10 else dt.date.today().isoformat()
+
+        tags = ticket.get("tags") if isinstance(ticket.get("tags"), list) else []
+        category = str(ticket.get("product_category") or ticket.get("category") or (tags[0] if tags else "general"))
+
+        try:
+            return FeedbackIn(
+                feedback_text=feedback_text,
+                date=date_str,
+                source="zendesk",
+                customer_id=customer_id,
+                product_category=category,
+                is_demo=False,
+            )
+        except ValidationError as exc:
+            raise AdapterValidationError(f"Invalid Zendesk ticket payload: {exc.errors()[0].get('msg', 'invalid')}") from exc
 
     def iter_items(self) -> Iterator[tuple[int, FeedbackIn | str]]:
-        raise NotImplementedError("SupportTicketAdapter is reserved for future integration.")
+        raise NotImplementedError("Use normalize_zendesk_payload for webhook ingestion.")
 
 
 class SurveyAdapter(FeedbackSourceAdapter):
-    """Placeholder interface for future NPS / CSAT survey ingestion."""
+    """Adapter for Typeform / survey webhook payloads."""
 
-    source_type = "survey"
+    source_type = "typeform"
+
+    @staticmethod
+    def normalize_typeform_payload(payload: dict[str, Any]) -> FeedbackIn:
+        """Normalize Typeform webhook JSON or flat survey JSON into a validated FeedbackIn."""
+        if not isinstance(payload, dict):
+            raise AdapterValidationError("Typeform webhook payload must be a JSON object.")
+
+        form_resp = payload.get("form_response") if isinstance(payload.get("form_response"), dict) else None
+        if form_resp is not None:
+            answers = form_resp.get("answers") if isinstance(form_resp.get("answers"), list) else []
+            text_parts: list[str] = []
+            email_val: str | None = None
+            for ans in answers:
+                if not isinstance(ans, dict):
+                    continue
+                if ans.get("type") == "email" and ans.get("email"):
+                    email_val = str(ans["email"]).strip()
+                elif ans.get("text"):
+                    text_parts.append(str(ans["text"]).strip())
+                elif isinstance(ans.get("choice"), dict) and ans["choice"].get("label"):
+                    text_parts.append(str(ans["choice"]["label"]).strip())
+
+            feedback_text = " | ".join(p for p in text_parts if p)
+            hidden = form_resp.get("hidden") if isinstance(form_resp.get("hidden"), dict) else {}
+            customer_id = str(
+                hidden.get("customer_id")
+                or hidden.get("email")
+                or email_val
+                or form_resp.get("token")
+                or "typeform_anonymous"
+            ).strip()
+            raw_date = str(form_resp.get("submitted_at") or "").strip()
+            date_str = raw_date[:10] if len(raw_date) >= 10 else dt.date.today().isoformat()
+            category = str(hidden.get("product_category") or hidden.get("category") or "general").strip()
+        else:
+            feedback_text = str(payload.get("feedback_text") or payload.get("answer") or "").strip()
+            customer_id = str(
+                payload.get("customer_id") or payload.get("email") or payload.get("response_id") or "typeform_anonymous"
+            ).strip()
+            raw_date = str(payload.get("submitted_at") or payload.get("date") or "").strip()
+            date_str = raw_date[:10] if len(raw_date) >= 10 else dt.date.today().isoformat()
+            category = str(payload.get("product_category") or payload.get("category") or "general").strip()
+
+        if not feedback_text:
+            raise AdapterValidationError("Typeform payload must include at least one text answer or feedback_text.")
+
+        try:
+            return FeedbackIn(
+                feedback_text=feedback_text,
+                date=date_str,
+                source="typeform",
+                customer_id=customer_id,
+                product_category=category,
+                is_demo=False,
+            )
+        except ValidationError as exc:
+            raise AdapterValidationError(f"Invalid Typeform payload: {exc.errors()[0].get('msg', 'invalid')}") from exc
 
     def iter_items(self) -> Iterator[tuple[int, FeedbackIn | str]]:
-        raise NotImplementedError("SurveyAdapter is reserved for future integration.")
+        raise NotImplementedError("Use normalize_typeform_payload for webhook ingestion.")

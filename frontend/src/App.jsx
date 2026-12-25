@@ -18,11 +18,13 @@ import {
 } from 'recharts'
 import {
   connectUnlinkedFeedback,
+  fetchExecutiveSummaryMarkdown,
   fetchFeedback,
   fetchHealth,
   fetchIntelligenceThemes,
   fetchOverview,
   fetchRecommendations,
+  fetchSentimentSpikes,
   fetchThemeDetail,
   fetchTrends,
   recallHindsight,
@@ -42,6 +44,65 @@ const SIGNAL_LABELS = {
   repeated_issue: 'Repeated Issue',
   possible_emerging: 'Possible Emerging',
   single_customer_signal: 'Single-Customer Signal',
+}
+
+function downloadMarkdownFile(filename, content) {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
+}
+
+function buildRecommendationTicketMarkdown(rec) {
+  const quotes = (rec.supporting_quotes || [])
+    .map(
+      (q) =>
+        `- "${q.feedback_text}" — _source: \`${q.source}\`, date: \`${q.date}\`, id: \`${q.feedback_id}\`_`,
+    )
+    .join('\n')
+  return [
+    `## ${rec.title}`,
+    '',
+    `- **Priority:** ${rec.priority.toUpperCase()} (${SIGNAL_LABELS[rec.signal_type] || rec.signal_type})`,
+    `- **Affected Product Area:** \`${rec.category}\``,
+    `- **Supporting Feedback Count:** n=${rec.supporting_count} (${rec.unique_customers} unique customer(s))`,
+    '',
+    '### Rationale',
+    rec.rationale,
+    '',
+    '### Supporting Customer Evidence',
+    quotes || '- No quotes available.',
+    '',
+  ].join('\n')
+}
+
+function buildThemeTicketMarkdown(theme, evidence) {
+  const quotes = (evidence || [])
+    .map(
+      (ev) =>
+        `- "${ev.feedback_text}" — _customer: \`${ev.customer_ref}\`, source: \`${ev.source}\`, date: \`${ev.date}\`, id: \`${ev.feedback_id}\`_`,
+    )
+    .join('\n')
+  return [
+    `## [Issue] ${theme.canonical_name}`,
+    '',
+    `- **Status:** ${theme.status} (Trend: \`${theme.trend_direction}\`)`,
+    `- **Affected Product Area:** \`${theme.product_area}\``,
+    `- **Supporting Feedback Count:** n=${theme.report_count} (${theme.unique_customers} unique customer(s))`,
+    `- **Observed Window:** ${theme.first_observed} to ${theme.last_observed}`,
+    '',
+    '### Rationale & Recommended Investigation',
+    theme.recommended_investigation,
+    '',
+    '### Supporting Customer Evidence',
+    quotes || '- No quotes available.',
+    '',
+  ].join('\n')
 }
 
 function IssueCard({ theme, isSelected, onInspect }) {
@@ -83,9 +144,10 @@ function IssueCard({ theme, isSelected, onInspect }) {
   )
 }
 
-function EvidenceExplorerPanel({ detail, onClose }) {
+function EvidenceExplorerPanel({ detail, onClose, copiedKey, onCopy }) {
   if (!detail) return null
   const { theme, evidence } = detail
+  const ticketMd = buildThemeTicketMarkdown(theme, evidence)
   return (
     <div className="evidence-panel">
       <div className="section-header">
@@ -96,7 +158,23 @@ function EvidenceExplorerPanel({ detail, onClose }) {
             {theme.first_observed} to {theme.last_observed}
           </p>
         </div>
-        <button type="button" className="secondary" onClick={onClose}>Close</button>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => onCopy(`theme-${theme.theme_id}`, ticketMd)}
+          >
+            {copiedKey === `theme-${theme.theme_id}` ? 'Copied!' : 'Copy Issue Markdown'}
+          </button>
+          <button
+            type="button"
+            className="secondary"
+            onClick={() => downloadMarkdownFile(`${theme.theme_id}.md`, ticketMd)}
+          >
+            Download .md
+          </button>
+          <button type="button" className="secondary" onClick={onClose}>Close</button>
+        </div>
       </div>
 
       <div className="banner" style={{ marginBottom: '12px' }}>
@@ -146,6 +224,7 @@ export default function App() {
   const [feedbackPage, setFeedbackPage] = useState(null)
   const [intelligence, setIntelligence] = useState(null)
   const [selectedThemeDetail, setSelectedThemeDetail] = useState(null)
+  const [spikesData, setSpikesData] = useState(null)
 
   const [activeTab, setActiveTab] = useState('dashboard')
   const [windowDays, setWindowDays] = useState(14)
@@ -172,7 +251,16 @@ export default function App() {
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [copiedKey, setCopiedKey] = useState('')
   const abortRef = useRef(null)
+
+  function copyText(key, value) {
+    if (navigator?.clipboard?.writeText) {
+      navigator.clipboard.writeText(value).catch(() => {})
+    }
+    setCopiedKey(key)
+    setTimeout(() => setCopiedKey((prev) => (prev === key ? '' : prev)), 2000)
+  }
 
   const loadDashboard = useCallback(async () => {
     if (abortRef.current) {
@@ -184,13 +272,14 @@ export default function App() {
 
     setError('')
     try {
-      const [h, ov, tr, recs, fb, intel] = await Promise.all([
+      const [h, ov, tr, recs, fb, intel, sp] = await Promise.all([
         fetchHealth({ signal }),
         fetchOverview({ signal }),
         fetchTrends(windowDays, { signal }),
         fetchRecommendations(true, { signal }),
         fetchFeedback({ page, pageSize: 10, sentiment: sentimentFilter, source: sourceFilter, search: searchQuery, signal }),
         fetchIntelligenceThemes({ signal }),
+        fetchSentimentSpikes({ signal }),
       ])
       if (signal.aborted) return
       setHealth(h)
@@ -199,6 +288,7 @@ export default function App() {
       setRecommendations(recs)
       setFeedbackPage(fb)
       setIntelligence(intel)
+      setSpikesData(sp)
     } catch (err) {
       if (err?.name === 'AbortError') return
       setError(err.message || 'Failed to load dashboard data.')
@@ -315,6 +405,19 @@ export default function App() {
     }
   }
 
+  async function handleDownloadSummary() {
+    setBusy(true)
+    setError('')
+    try {
+      const md = await fetchExecutiveSummaryMarkdown(windowDays)
+      downloadMarkdownFile(`feedback-summary-${windowDays}d.md`, md)
+    } catch (err) {
+      setError(err.message || 'Failed to download executive summary.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function handleMemorySearch(e) {
     e.preventDefault()
     if (!memoryQuery.trim()) return
@@ -416,16 +519,28 @@ export default function App() {
               </div>
             )}
 
+            {spikesData?.spikes?.length > 0 && (
+              <div className="banner error">
+                <strong>Sentiment Spike Alert (&ge;{spikesData.threshold_pct}% negative, n&ge;{spikesData.min_sample_size}):</strong>{' '}
+                {spikesData.spikes.map((s) => `${s.product_area} (${s.negative_pct}%, n=${s.negative_n}/${s.total_n})`).join(' | ')}
+              </div>
+            )}
+
             {/* 1. Executive Overview */}
             {overview && (
               <section aria-label="Executive Overview">
                 <div className="section-header">
                   <h2>1. Executive Overview</h2>
-                  {unlinkedCount > 0 && (
-                    <button type="button" className="secondary" disabled={busy} onClick={handleConnectUnlinked}>
-                      Connect Unlinked Feedback ({unlinkedCount})
+                  <div className="row-actions">
+                    <button type="button" className="secondary" disabled={busy} onClick={handleDownloadSummary}>
+                      Download Summary (.md)
                     </button>
-                  )}
+                    {unlinkedCount > 0 && (
+                      <button type="button" className="secondary" disabled={busy} onClick={handleConnectUnlinked}>
+                        Connect Unlinked Feedback ({unlinkedCount})
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="grid-kpi">
                   <div className="kpi-card">
@@ -509,6 +624,8 @@ export default function App() {
                 <EvidenceExplorerPanel
                   detail={selectedThemeDetail}
                   onClose={() => setSelectedThemeDetail(null)}
+                  copiedKey={copiedKey}
+                  onCopy={copyText}
                 />
 
                 <p className="kpi-sub" style={{ marginTop: '10px', marginBottom: 0 }}>
@@ -670,13 +787,29 @@ export default function App() {
                             <span className="pill">{rec.unique_customers} customer(s) &bull; n={rec.supporting_count}</span>
                             <span className="pill">{rec.category}</span>
                           </div>
-                          <button
-                            type="button"
-                            className="secondary"
-                            onClick={() => setExpandedRecs((p) => ({ ...p, [rec.id]: !p[rec.id] }))}
-                          >
-                            {isOpen ? 'Hide Evidence' : `View Evidence (${rec.supporting_quotes.length})`}
-                          </button>
+                          <div className="row-actions">
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() => copyText(`rec-${rec.id}`, buildRecommendationTicketMarkdown(rec))}
+                            >
+                              {copiedKey === `rec-${rec.id}` ? 'Copied!' : 'Copy Issue'}
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() => downloadMarkdownFile(`${rec.id}-issue.md`, buildRecommendationTicketMarkdown(rec))}
+                            >
+                              .md
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary"
+                              onClick={() => setExpandedRecs((p) => ({ ...p, [rec.id]: !p[rec.id] }))}
+                            >
+                              {isOpen ? 'Hide Evidence' : `View Evidence (${rec.supporting_quotes.length})`}
+                            </button>
+                          </div>
                         </div>
                         <p className="subtitle" style={{ marginTop: '6px' }}>{rec.rationale}</p>
                         {isOpen && (
@@ -791,6 +924,8 @@ export default function App() {
             <EvidenceExplorerPanel
               detail={selectedThemeDetail}
               onClose={() => setSelectedThemeDetail(null)}
+              copiedKey={copiedKey}
+              onCopy={copyText}
             />
           </section>
         )}
@@ -1067,13 +1202,75 @@ export default function App() {
                       <span className="pill ok">Live</span>
                     </div>
                     <p className="subtitle" style={{ marginBottom: '8px' }}>
-                      Ingest from web widgets, desktop apps, or webhooks via <code>POST /api/v1/feedback</code>.{' '}
+                      Ingest from web widgets, desktop apps, or services via <code>POST /api/v1/feedback</code>.{' '}
                       Auth: {health?.ingest_key_configured ? 'X-API-Key Required' : 'Open (set INGEST_API_KEY in backend/.env)'}.
                     </p>
+                    <div className="row-actions" style={{ marginBottom: '8px' }}>
+                      <code style={{ fontSize: '0.76rem' }}>{`${window.location.origin}/api/v1/feedback`}</code>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => copyText('rest', `${window.location.origin}/api/v1/feedback`)}
+                      >
+                        {copiedKey === 'rest' ? 'Copied!' : 'Copy URL'}
+                      </button>
+                    </div>
                   </div>
-                  <pre className="code-block">{`curl -X POST http://127.0.0.1:8000/api/v1/feedback \\
-  -H "Content-Type: application/json" \\
+                  <pre className="code-block">{`curl -X POST ${window.location.origin}/api/v1/feedback \\
+  -H "Content-Type: application/json" \\${health?.ingest_key_configured ? '\n  -H "X-API-Key: <YOUR_INGEST_API_KEY>" \\' : ''}
   -d '{"feedback_text":"Desktop app freezes","source":"desktop_app","customer_id":"user_42","product_category":"desktop"}'`}</pre>
+                </div>
+
+                <div className="source-card">
+                  <div>
+                    <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
+                      <strong>Zendesk Webhook</strong>
+                      <span className="pill ok">Live</span>
+                    </div>
+                    <p className="subtitle" style={{ marginBottom: '8px' }}>
+                      Normalizes nested or flat Zendesk ticket webhooks via <code>SupportTicketAdapter</code>.{' '}
+                      Auth: {health?.ingest_key_configured ? 'X-API-Key Required' : 'Open (set INGEST_API_KEY in backend/.env)'}.
+                    </p>
+                    <div className="row-actions" style={{ marginBottom: '8px' }}>
+                      <code style={{ fontSize: '0.76rem' }}>{`${window.location.origin}/api/v1/webhooks/zendesk`}</code>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => copyText('zendesk', `${window.location.origin}/api/v1/webhooks/zendesk`)}
+                      >
+                        {copiedKey === 'zendesk' ? 'Copied!' : 'Copy URL'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="code-block">{`curl -X POST ${window.location.origin}/api/v1/webhooks/zendesk \\
+  -H "Content-Type: application/json" \\${health?.ingest_key_configured ? '\n  -H "X-API-Key: <YOUR_INGEST_API_KEY>" \\' : ''}
+  -d '{"ticket":{"id":1042,"subject":"Checkout hang","description":"Coupon freezes Safari","requester":{"email":"cust@acme.com"},"tags":["checkout"]}}'`}</pre>
+                </div>
+
+                <div className="source-card">
+                  <div>
+                    <div className="row-actions" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
+                      <strong>Typeform Webhook</strong>
+                      <span className="pill ok">Live</span>
+                    </div>
+                    <p className="subtitle" style={{ marginBottom: '8px' }}>
+                      Normalizes Typeform survey responses via <code>SurveyAdapter</code>.{' '}
+                      Auth: {health?.ingest_key_configured ? 'X-API-Key Required' : 'Open (set INGEST_API_KEY in backend/.env)'}.
+                    </p>
+                    <div className="row-actions" style={{ marginBottom: '8px' }}>
+                      <code style={{ fontSize: '0.76rem' }}>{`${window.location.origin}/api/v1/webhooks/typeform`}</code>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => copyText('typeform', `${window.location.origin}/api/v1/webhooks/typeform`)}
+                      >
+                        {copiedKey === 'typeform' ? 'Copied!' : 'Copy URL'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre className="code-block">{`curl -X POST ${window.location.origin}/api/v1/webhooks/typeform \\
+  -H "Content-Type: application/json" \\${health?.ingest_key_configured ? '\n  -H "X-API-Key: <YOUR_INGEST_API_KEY>" \\' : ''}
+  -d '{"form_response":{"submitted_at":"2026-12-25T10:00:00Z","hidden":{"customer_id":"user_99","product_category":"mobile"},"answers":[{"type":"text","text":"Mobile app logs me out"}]}}'`}</pre>
                 </div>
 
                 <div className="source-card">
@@ -1082,22 +1279,6 @@ export default function App() {
                     <span className="pill warn">Coming Soon</span>
                   </div>
                   <p className="subtitle">Scheduled review ingestion via AppReviewAdapter. Not yet operational.</p>
-                </div>
-
-                <div className="source-card">
-                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
-                    <strong>Zendesk &amp; Intercom</strong>
-                    <span className="pill warn">Coming Soon</span>
-                  </div>
-                  <p className="subtitle">Support ticket webhook sync via SupportTicketAdapter. Not yet operational.</p>
-                </div>
-
-                <div className="source-card">
-                  <div className="row-actions" style={{ justifyContent: 'space-between' }}>
-                    <strong>Typeform &amp; NPS Surveys</strong>
-                    <span className="pill warn">Coming Soon</span>
-                  </div>
-                  <p className="subtitle">CSAT/NPS survey sync via SurveyAdapter. Not yet operational.</p>
                 </div>
               </div>
             </section>

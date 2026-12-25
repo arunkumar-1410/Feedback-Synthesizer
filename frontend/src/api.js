@@ -79,3 +79,15 @@ export function connectUnlinkedFeedback(batchSize = 10) {
     method: 'POST',
   })
 }
+
+export function fetchSentimentSpikes({ signal } = {}) {
+  return request('/v1/alerts/spikes', { signal })
+}
+
+export async function fetchExecutiveSummaryMarkdown(windowDays = 14) {
+  const response = await fetch(`${API_BASE}/v1/reports/summary?format=markdown&window_days=${windowDays}`)
+  if (!response.ok) {
+    throw new Error(`Failed to generate summary (${response.status})`)
+  }
+  return response.text()
+}

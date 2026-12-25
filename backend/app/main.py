@@ -5,19 +5,21 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-from app.adapters import AdapterValidationError, CSVFeedbackAdapter
+from app.adapters import AdapterValidationError, CSVFeedbackAdapter, SupportTicketAdapter, SurveyAdapter
 from app.analytics import build_recommendations, compute_overview, compute_trends
 from app.config import Settings, get_settings, redact_secrets
 from app.database import FeedbackRepository
 from app.hindsight_service import HindsightService, HindsightServiceError
 from app.intelligence import FeedbackIntelligenceEngine
 from app.llm_analyzer import GroqFeedbackAnalyzer, LLMAnalysisError, LLMNotConfiguredError
+from app.rate_limiter import SlidingWindowRateLimiter
+from app.reports import build_executive_summary_markdown, detect_sentiment_spikes, dispatch_spike_alerts
 from app.models import (
     AnalyzeBatchResponse,
     ExternalFeedbackIngestRequest,
@@ -73,6 +75,39 @@ def get_intelligence(
     hindsight: HindsightService = Depends(get_hindsight),
 ) -> FeedbackIntelligenceEngine:
     return FeedbackIntelligenceEngine(settings=settings, repo=repo, hindsight=hindsight)
+
+
+_ingest_rate_limiter = SlidingWindowRateLimiter(
+    max_requests=_initial_settings.rate_limit_requests,
+    window_seconds=_initial_settings.rate_limit_window_seconds,
+)
+
+
+def get_rate_limiter() -> SlidingWindowRateLimiter:
+    return _ingest_rate_limiter
+
+
+def _verify_ingest_auth_and_rate_limit(
+    request: Request,
+    x_api_key: Optional[str],
+    settings: Settings,
+    rate_limiter: SlidingWindowRateLimiter,
+) -> None:
+    """Enforce constant-time X-API-Key validation (when configured) and per-IP/key rate limiting."""
+    if settings.ingest_key_configured:
+        if not x_api_key or not secrets.compare_digest(x_api_key.strip(), settings.ingest_api_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
+
+    rate_limiter.configure(settings.rate_limit_requests, settings.rate_limit_window_seconds)
+    client_ip = request.client.host if request.client else "unknown"
+    subject = rate_limiter.make_subject_key(client_ip, x_api_key)
+    allowed, retry_after = rate_limiter.allow(subject)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded. Please retry later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 @app.exception_handler(Exception)
@@ -383,6 +418,9 @@ def _ingest_and_process_single(
     except Exception as exc:
         warnings.append(redact_secrets(f"Theme connection deferred: {type(exc).__name__}", settings))
 
+    if analyzed and settings.alert_webhook_url:
+        dispatch_spike_alerts(repo.get_all_records(), settings)
+
     return SingleIngestResponse(
         status="ingested",
         feedback_id=fb_id,
@@ -424,6 +462,7 @@ def submit_public_feedback(
 
 @app.post("/api/v1/feedback", response_model=SingleIngestResponse)
 def ingest_external_feedback(
+    request: Request,
     payload: ExternalFeedbackIngestRequest,
     x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
     settings: Settings = Depends(get_settings),
@@ -431,11 +470,10 @@ def ingest_external_feedback(
     analyzer: GroqFeedbackAnalyzer = Depends(get_analyzer),
     hindsight: HindsightService = Depends(get_hindsight),
     intelligence: FeedbackIntelligenceEngine = Depends(get_intelligence),
+    rate_limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
 ) -> SingleIngestResponse:
     """Secure REST API endpoint for external applications (validates X-API-Key when configured)."""
-    if settings.ingest_key_configured:
-        if not x_api_key or not secrets.compare_digest(x_api_key.strip(), settings.ingest_api_key):
-            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key header.")
+    _verify_ingest_auth_and_rate_limit(request, x_api_key, settings, rate_limiter)
 
     try:
         item = FeedbackIn(
@@ -449,6 +487,48 @@ def ingest_external_feedback(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    return _ingest_and_process_single(item, settings, repo, analyzer, hindsight, intelligence)
+
+
+@app.post("/api/v1/webhooks/zendesk", response_model=SingleIngestResponse)
+def ingest_zendesk_webhook(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    settings: Settings = Depends(get_settings),
+    repo: FeedbackRepository = Depends(get_repo),
+    analyzer: GroqFeedbackAnalyzer = Depends(get_analyzer),
+    hindsight: HindsightService = Depends(get_hindsight),
+    intelligence: FeedbackIntelligenceEngine = Depends(get_intelligence),
+    rate_limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> SingleIngestResponse:
+    """Normalize and ingest Zendesk ticket webhook payloads into the unified pipeline."""
+    _verify_ingest_auth_and_rate_limit(request, x_api_key, settings, rate_limiter)
+    try:
+        item = SupportTicketAdapter.normalize_zendesk_payload(payload)
+    except AdapterValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return _ingest_and_process_single(item, settings, repo, analyzer, hindsight, intelligence)
+
+
+@app.post("/api/v1/webhooks/typeform", response_model=SingleIngestResponse)
+def ingest_typeform_webhook(
+    request: Request,
+    payload: dict[str, Any] = Body(...),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    settings: Settings = Depends(get_settings),
+    repo: FeedbackRepository = Depends(get_repo),
+    analyzer: GroqFeedbackAnalyzer = Depends(get_analyzer),
+    hindsight: HindsightService = Depends(get_hindsight),
+    intelligence: FeedbackIntelligenceEngine = Depends(get_intelligence),
+    rate_limiter: SlidingWindowRateLimiter = Depends(get_rate_limiter),
+) -> SingleIngestResponse:
+    """Normalize and ingest Typeform survey webhook payloads into the unified pipeline."""
+    _verify_ingest_auth_and_rate_limit(request, x_api_key, settings, rate_limiter)
+    try:
+        item = SurveyAdapter.normalize_typeform_payload(payload)
+    except AdapterValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _ingest_and_process_single(item, settings, repo, analyzer, hindsight, intelligence)
 
 
@@ -513,4 +593,43 @@ def connect_unlinked_feedback(
         "processed_count": len(pending),
         "connected_count": connected,
         "errors": errors,
+    }
+
+
+@app.get("/api/v1/reports/summary")
+def get_executive_summary_report(
+    format: str = Query(default="markdown", pattern="^(markdown|json)$"),
+    window_days: int = Query(default=14, ge=3, le=90),
+    repo: FeedbackRepository = Depends(get_repo),
+):
+    """Generate a deterministic executive summary report in Markdown or JSON."""
+    records = repo.get_all_records()
+    themes = repo.list_issue_themes()
+    markdown = build_executive_summary_markdown(records, themes, window_days=window_days)
+    if format == "json":
+        return {"window_days": window_days, "markdown": markdown}
+    return PlainTextResponse(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="feedback-executive-summary.md"'},
+    )
+
+
+@app.get("/api/v1/alerts/spikes")
+def get_sentiment_spikes(
+    settings: Settings = Depends(get_settings),
+    repo: FeedbackRepository = Depends(get_repo),
+) -> dict[str, object]:
+    """Return deterministic sentiment spike alerts where negative % >= threshold and n >= min_sample_size."""
+    records = repo.get_all_records()
+    spikes = detect_sentiment_spikes(
+        records,
+        threshold_pct=settings.alert_negative_threshold_pct,
+        min_sample_size=settings.alert_min_sample_size,
+    )
+    return {
+        "threshold_pct": settings.alert_negative_threshold_pct,
+        "min_sample_size": settings.alert_min_sample_size,
+        "webhook_configured": bool(settings.alert_webhook_url),
+        "spikes": spikes,
     }

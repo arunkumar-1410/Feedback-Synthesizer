@@ -31,6 +31,11 @@ class Settings:
     pii_salt: str
     cors_origins: tuple[str, ...]
     ingest_api_key: str = ""
+    rate_limit_requests: int = 30
+    rate_limit_window_seconds: int = 60
+    alert_webhook_url: str = ""
+    alert_negative_threshold_pct: float = 60.0
+    alert_min_sample_size: int = 5
 
     @property
     def hindsight_configured(self) -> bool:
@@ -46,7 +51,13 @@ class Settings:
 
     def secret_values(self) -> tuple[str, ...]:
         """Return non-empty secret values for log/error redaction."""
-        candidates = (self.hindsight_api_key, self.groq_api_key, self.pii_salt, self.ingest_api_key)
+        candidates = (
+            self.hindsight_api_key,
+            self.groq_api_key,
+            self.pii_salt,
+            self.ingest_api_key,
+            self.alert_webhook_url,
+        )
         return tuple(s for s in candidates if s and len(s) >= 6)
 
 
@@ -74,6 +85,11 @@ def get_settings() -> Settings:
         pii_salt=os.getenv("PII_SALT", "feedback-synthesizer-local-salt").strip(),
         cors_origins=cors_origins,
         ingest_api_key=os.getenv("INGEST_API_KEY", "").strip(),
+        rate_limit_requests=int(os.getenv("RATE_LIMIT_REQUESTS", "30")),
+        rate_limit_window_seconds=int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")),
+        alert_webhook_url=os.getenv("ALERT_WEBHOOK_URL", "").strip(),
+        alert_negative_threshold_pct=float(os.getenv("ALERT_NEGATIVE_THRESHOLD_PCT", "60.0")),
+        alert_min_sample_size=int(os.getenv("ALERT_MIN_SAMPLE_SIZE", "5")),
     )
 
 
